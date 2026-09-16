@@ -151,13 +151,13 @@ sequenceDiagram
 
 In other words, users shouldn't see effects before causes.
 
-For example, if writes happen in order $W_1 \rightarrow W_2 \rightarrow W_3$, a reader should see only a prefix of that order. Valid prefixes include $emptyset$, $[W_1]$, $[W_1, W_2]$, and $[W_1, W_2, W_3]$; invalid reads include $[W_2]$, $[W_1, W_3]$, and $[W_3]$.
+For example, if writes happen in order $W_1 \rightarrow W_2 \rightarrow W_3$, a reader should see only a prefix of that order. Valid prefixes include $\emptyset$, $[W_1]$, $[W_1, W_2]$, and $[W_1, W_2, W_3]$; invalid reads include $[W_2]$, $[W_1, W_3]$, and $[W_3]$.
 
 In the example above, the invalid read `["fine thank you!"]` appears briefly before it becomes the valid prefix `["how are you?", "fine thank you!"]`. This violates causality because "how are you?" causes "fine thank you!"; showing the effect without the cause violates that causal order.
 
 > Consistent prefix reads are commonly discussed with partitions, but they can also be violated in multi-leader or leaderless setups.
 
-### Solutions
+#### Solutions
 
 Solutions include mechanisms to keep track of causal dependencies, and ensuring causally related data is written to the same partition.
 
