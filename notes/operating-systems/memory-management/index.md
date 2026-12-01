@@ -50,7 +50,7 @@ For example, with base `8000` and limit `5000`, logical address `4096` translate
 
 Fixed partitioning divides memory into a fixed collection of partitions, with one process occupying a partition. In the equal-sized version, allocation is straightforward because any free partition large enough for the process is interchangeable.
 
-Unused space inside a partition is called *internal fragmentation*. 
+Unused space inside a partition is called *internal fragmentation*.
 
 The following example shows unused space inside fixed-size partitions:
 
@@ -106,7 +106,7 @@ Each process has its own page table. Page 3 in one process can therefore map to 
 
 > Processes can also share a physical frame by mapping it in their respective page tables. For example, several processes can map the same code frame read-only instead of keeping separate physical copies. The shared frame can appear at different logical page numbers in each process.
 
-The *memory management unit* (MMU) performs translation and checks access permissions. The operating system creates and updates the mappings.
+The operating system creates and updates the page tables. The processor uses them to translate addresses and enforce access permissions.
 
 #### Page Table Entries
 
@@ -177,6 +177,14 @@ To translate virtual address 53 (`11 01 01` in binary):
 3. Preserve offset 1: $7\times4+1=29$.
 
 More levels repeat the same idea with more index fields. This saves table memory for sparse address spaces, but a TLB miss may require several dependent lookups.
+
+### Inverted Page Tables
+
+An *inverted page table* keeps one system-wide table indexed by physical frame. Each entry identifies the address space and virtual page mapped to that frame. Its size depends on physical memory rather than the combined virtual address spaces of all processes.
+
+The downside is slower lookup. Given an address-space identifier and virtual page number, the frame number isn't known yet, so the table can't be indexed directly.
+
+> Shared frames need additional metadata to represent multiple virtual mappings. Inverted page tables also differ from reverse-mapping metadata maintained alongside ordinary page tables.
 
 ## Segmentation
 
@@ -293,13 +301,21 @@ The fourteenth byte of the heap segment is therefore at physical address 61.
 
 Segments can now grow by adding pages without finding a larger contiguous physical region. Growing within an existing final page doesn't change the page limit; growing beyond it requires additional page mappings and a larger page limit.
 
-## Translation Lookaside Buffers
+## Hardware Address Translation
 
-A *translation lookaside buffer* (TLB) is a hardware cache of virtual-page-to-physical-frame translations and access permissions. It is part of the MMU. 
+### Memory Management Unit
 
-It avoids walking the page tables for every memory access. The TLB **caches translations, not the contents of a page**.
+The *memory management unit* (MMU) is processor hardware that translates virtual addresses and checks access permissions. Each CPU core typically has its own MMU, so cores can use different page-table contexts. If an access can't complete using the current mapping or permissions, it raises a fault for the OS to handle. Page tables are data structures in memory; the MMU reads and interprets them.
 
-### Hits and Misses
+The active page-table root is selected through a privileged register, often called the *page-table base register* (PTBR). Switching to a different address space changes the active page-table context, without copying the process's memory.
+
+### Translation Lookaside Buffers
+
+A *translation lookaside buffer* (TLB) is a hardware cache of virtual-page-to-physical-frame translations and access permissions used by the MMU. It avoids walking the page tables for every memory access. The TLB **caches translations, not the contents of a page**.
+
+Modern CPUs commonly split the first-level TLB into an *instruction TLB* (iTLB) for instruction fetches and a *data TLB* (dTLB) for loads and stores. This lets instruction fetches and data accesses look up translations in parallel, reducing contention. It also prevents data accesses from evicting instruction translations from the iTLB.
+
+#### Hits and Misses
 
 On a TLB hit, the hardware uses the cached frame number and checks the cached permissions. On a TLB miss, a processor walks the page tables and caches the translation for later accesses.
 
@@ -316,14 +332,29 @@ flowchart LR
 
 The hit path takes $1+50=51$ ns. The miss path takes $1+50+50=101$ ns because it needs an extra memory access for the page-table entry.
 
-> A TLB miss doesn't necessarily require a DRAM access: page-table entries may already be in CPU data caches or paging-structure caches.
+> A TLB miss doesn't necessarily require a DRAM access. Page-table entries may already be in CPU data caches or paging-structure caches.
 
 The same idea applies to segmentation with paging: the TLB caches the resulting page-to-frame translations, avoiding repeated page-table lookups. Segment bounds and permissions must still be enforced.
 
-### Context Switches
+#### Context Switches
 
 Different processes can use the same page number for different physical frames. Reusing the previous process's translation could therefore access the wrong memory. Without address-space tags, switching between address spaces requires flushing the previous process's TLB entries.
 
 After a flush, initial accesses encounter TLB misses and must walk the page tables to repopulate the TLB. Once a page's translation is cached, subsequent accesses to that page can hit until the entry is evicted or invalidated. This warm-up cost is one reason context switching is expensive.
 
-> Modern address-space tags, such as x86 PCIDs, can preserve entries across switches. Switching between threads in the same address space doesn't inherently require a flush.
+> In modern systems, *address-space tags* such as [x86 PCIDs](https://docs.kernel.org/arch/x86/pti.html#overhead), can preserve entries from several address spaces across switches. Entries must still be invalidated when their mappings become stale or a tag is reused for a different address space. Switching between threads in the same address space doesn't inherently require a flush.
+
+#### TLB Shootdowns
+
+Changing a mapping can also require invalidating cached translations. A *TLB shootdown* coordinates invalidation on other CPU cores that might still hold the old translation, for example after unmapping a page or changing its permissions.
+
+### CPU Caches
+
+CPU caches such as L1 and L2 hold copies of instructions and data. They differ from the TLB, which caches address translations.
+
+The cache lookup key can come from either kind of address:
+
+- Physical address: use the address obtained after translation by the MMU.
+- Virtual address: use the program's address directly, allowing lookup to start without waiting for translation.
+
+Using a virtual address can save translation time on the cache lookup. Some caches still need the physical address to confirm a hit, and access permissions must still be enforced.

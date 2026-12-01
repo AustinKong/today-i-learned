@@ -1,0 +1,279 @@
+---
+title: Virtual Memory
+category: Operating Systems
+---
+
+import ClockSimulation from './components/ClockSimulation';
+
+*Virtual memory* separates a process's address space from physical memory. The operating system maps virtual addresses to physical frames and can keep only the pages currently needed in RAM. A process's address space can therefore be larger than the physical memory available to it.
+
+The paging scheme in [[Memory Management]] provides the address translation. Paged virtual memory extends it by managing which pages occupy RAM while the program continues using the same virtual addresses.
+
+## Virtual Memory Fundamentals
+
+### Page Residency
+
+A page is *resident* when its contents are in RAM. A valid virtual page can be nonresident. Accessing it traps into the OS, which can make its contents available and update the page table before retrying the instruction.
+
+The present bit in a [[Memory Management|page-table entry]] (PTE) identifies entries with resident mappings. A nonresident page has no usable frame number yet; the OS tracks whether to retrieve its contents or create them. A page that hasn't been initialized doesn't need a copy on disk.
+
+### File-Backed and Anonymous Pages
+
+*File-backed memory* gets its initial contents from a file, such as an executable, shared library, or data file. *Anonymous memory* has no ordinary backing file and initially provides zero-filled contents, as with newly allocated heap and stack pages.
+
+The distinction determines how the OS supplies the initial contents:
+
+| Type | Initial contents | Examples |
+| --- | --- | --- |
+| File-backed | Bytes from a mapped file | Executable code, shared libraries, memory-mapped data files |
+| Anonymous | Zero-filled memory | New heap pages, stack pages, explicit anonymous mappings |
+
+### Backing Storage
+
+A *backing store* preserves contents outside their current RAM frame so they can be recovered later. Two common backing stores are files and swap space:
+
+| Backing store | Contents preserved |
+| --- | --- |
+| Mapped file | Original contents of file-backed pages |
+| Swap space | Anonymous page contents that must survive eviction |
+
+*Swap space* is OS-managed storage, usually on an SSD or hard drive, used to preserve page contents while they aren't in RAM. On Linux, it commonly uses a [swap file or dedicated swap partition](https://man7.org/linux/man-pages/man2/swapon.2.html). *Swapping out* saves a page's contents there so its frame can be reused; *swapping in* brings the contents back into RAM when needed.
+
+Swap is useful for modified heap or stack data that has no original file to reload. Clean file-backed pages can instead be discarded and read from their original file. An untouched anonymous page can be created as zero-filled memory without storing a copy anywhere first.
+
+> Virtual memory doesn't require swap. Address translation, protection, demand-zero allocation, and file-backed paging remain useful without it.
+
+The following example shows pages in RAM, in swap, and not yet allocated:
+
+![Page residency and backing](./assets/page-residency.excalidraw)
+
+### Page Cache
+
+The *page cache* keeps file contents in physical RAM so repeated accesses don't require repeated storage reads. The kernel manages it across processes, identifying cached pages by their file and position within that file.
+
+## Demand Paging
+
+*Demand paging* loads or allocates a page only when it is accessed. Reserving a large address range therefore doesn't immediately require the same amount of RAM. This reduces startup work and avoids allocating physical pages that are never used.
+
+### Locality
+
+Keeping only part of a process in RAM works because programs usually exhibit locality:
+
+- *Temporal locality*: Recently accessed locations are likely to be accessed again.
+- *Spatial locality*: Locations near a recently accessed address are likely to be accessed soon.
+
+### Page Faults
+
+A *page fault* occurs when an access can't complete using the current page-table mapping or permissions. The CPU traps into the OS, which checks whether the address belongs to a valid mapping and whether the access is allowed.
+
+Three common cases are:
+
+1. A resident page's permissions block the access.
+2. The page isn't in RAM. The OS loads it from a file or swap into a free or reclaimed frame. New anonymous memory can instead be zero-filled without storage I/O.
+3. The page is already in RAM, but this process has no present PTE for it. The OS maps the existing frame without a new data frame or storage read.
+
+> For case 3, an example would be: A and B map the same file. A accesses file page 3, loading it into the page cache. B's first access faults because its page table doesn't map it yet; the OS maps the cached frame into B's address space.
+
+#### Handling
+
+The following flow shows how the OS handles a recoverable fault or rejects an illegal access:
+
+```mermaid
+flowchart LR
+    Fault["Page fault"] --> Valid{"Access allowed by OS mapping?"}
+    Valid -->|No| Signal["Deliver fault signal, usually SIGSEGV"]
+    Valid -->|Yes| Existing{"Can reuse an existing frame?"}
+    Existing -->|Yes| Mapping
+    Existing -->|No| Free{"Free frame available?"}
+    Free -->|No| Reclaim["Reclaim a frame"]
+    Free -->|Yes| Contents["Load, zero, or copy page contents"]
+    Reclaim --> Contents
+    Contents --> Mapping["Update page table and invalidate stale TLB entries"]
+    Mapping --> Retry["Retry faulting instruction"]
+```
+
+#### Minor and Major Page Faults
+
+A *minor page fault* (soft fault) is resolved without reading the required page from storage. The OS may still need to allocate or zero memory, copy a page, or install a mapping to an existing resident page. A *major page fault* (hard fault) requires I/O to bring the required contents into RAM.
+
+The distinction depends on the work needed to resolve that access:
+
+| Situation | Typical classification | Work performed |
+| --- | --- | --- |
+| First access to new anonymous memory | Minor | Map a zero page or allocate zero-filled memory |
+| Write to a shared copy-on-write page | Minor | Allocate and copy memory, then update the mapping |
+| File page already in the page cache | Minor | Map the existing resident page |
+| File page absent from the page cache | Major | Read the contents from the file |
+| Swapped-out page that needs a storage read | Major | Read the contents from swap |
+
+> Linux exposes minor and major fault counts as `ru_minflt` and `ru_majflt` in [`getrusage(2)`](https://man7.org/linux/man-pages/man2/getrusage.2.html).
+
+### Prefaulting and Read-Ahead
+
+*Prefaulting* prepares pages before a latency-sensitive access, moving some fault work earlier. *Read-ahead* fetches additional file pages in anticipation of future accesses, commonly benefiting sequential access. These mechanisms can make later accesses cheaper, at the cost of doing work for pages that might never be used.
+
+## Page Replacement
+
+*Page replacement* chooses which resident page to evict when a frame is needed. A good policy keeps pages that are likely to be used again, reducing future page faults.
+
+### Eviction and Dirty Pages
+
+An eviction doesn't always require writing data:
+
+- A clean file-backed page can be discarded and read from its file later.
+- A dirty shared file-backed page generally needs writeback before its frame can be reused.
+- Anonymous data that must survive eviction needs backing such as swap; it can't simply be discarded.
+
+### Optimal Replacement
+
+*Optimal replacement* (OPT), also called Belady's optimal algorithm, evicts the page whose next reference is farthest in the future. A page that's never referenced again is an ideal victim.
+
+For a fixed number of frames, OPT produces the fewest faults for a given reference string under the demand-paging model. It can't be implemented for an arbitrary running program because future references aren't known, but it provides a baseline for comparing other policies.
+
+### FIFO
+
+*First-in, first-out* (FIFO) evicts the page that entered memory earliest. Maintain a queue: append newly loaded pages and evict from the front.
+
+FIFO is simple to implement, but ignores how often a page is used. FIFO also suffers from Belady's Anomaly.
+
+#### Belady's Anomaly
+
+*Belady's anomaly* occurs when adding frames increases the number of page faults for the same reference string under a particular policy.
+
+For the following sequence, assume initially empty frames and count the initial loads as faults:
+
+```text
+1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5
+```
+
+FIFO produces these outcomes, where `F` means a fault and `H` means a hit:
+
+| Frames | Outcomes in reference order | Faults |
+| --- | --- | --- |
+| 3 | F F F F F F F H H F F H | 9 |
+| 4 | F F F F H H F F F F F F | 10 |
+
+### LRU
+
+*Least recently used* (LRU) evicts the page whose most recent reference is oldest. Unlike FIFO, every reference changes recency.
+
+A hash table and doubly linked list can provide expected $O(1)$ lookup, recency updates, and eviction. For page replacement, however, recency must be tracked on **every memory reference**, including accesses that hit in the TLB or CPU caches.
+
+Ordinary loads, stores, and instruction fetches run in hardware without entering the kernel, so the OS doesn't receive a callback for each access. Exact tracking would require every memory access to trap, which will slow down all accesses significantly.
+
+Therefore, LRU is impractical to implement in reality.
+
+### CLOCK
+
+*CLOCK* approximates LRU using an *accessed bit* for each page. Hardware sets the bit to 1 when the page is accessed.
+
+The frames form a circular list, with a *clock hand* pointing to the next frame to examine. When a page needs to be replaced, CLOCK scans from the hand. If a page's accessed bit is 1, it clears the bit and moves on. If the bit is 0, it replaces the page and advances the hand.
+
+Accessing a page again sets its bit back to 1, giving it another chance to survive the next scan. This tracks whether a page has been used since its bit was cleared, without maintaining the exact access order required by LRU.
+
+The following simulation shows how the hand moves as pages are accessed and replaced:
+
+<ClockSimulation client:visible />
+
+> The simulation insert pages with an accessed bit of 0. Other versions set it to 1, which can change the replacement order.
+
+## Working Sets, Thrashing, and Frame Allocation
+
+### Working Sets
+
+A process's *working set* is the set of distinct pages it has referenced recently. $W(t,\Delta)$ contains the pages referenced during a window of $\Delta$ references ending at reference $t$. Its size estimates how many frames the current execution phase needs.
+
+> For example, a process may reserve 8 GiB of virtual memory while repeatedly accessing only 40 MiB. Its current working set is closer to the active 40 MiB than to the reserved 8 GiB. Its *resident set* is the set actually in RAM, which may include inactive pages or omit recently evicted working-set pages.
+
+A window that's too short can miss pages needed by the current loop or function. A window that's too long can include pages from a previous execution phase.
+
+The following example compares two five-reference windows from different execution phases:
+
+![Working-set windows](./assets/working-set.excalidraw)
+
+A working set model may inform us on the ideal number of frames to allocate each process.
+
+### Thrashing
+
+*Thrashing* occurs when a workload spends much of its time repeatedly faulting in pages and evicting other pages it will need again. Useful execution makes little progress because the active working set doesn't fit in the available frames.
+
+If the combined active working sets exceed available frames, changing the victim policy alone can't make them all fit. Reducing concurrent workloads, improving locality, reducing the active data set, or adding RAM can reduce the pressure. Adding swap can provide more backing capacity, but doesn't make the active pages fit in RAM.
+
+### Frame Allocation
+
+*Frame allocation* determines how physical frames are distributed among processes. A process with too few frames may repeatedly evict pages that it still needs, regardless of the replacement policy.
+
+For $N$ allocatable frames and $M$ processes, equal allocation gives each process approximately $N/M$ frames. Proportional allocation instead weights the share by a process's memory size $s_i$:
+
+$$
+f_i\approx N\frac{s_i}{\sum_j s_j}
+$$
+
+Neither rule accounts for the current working set.
+
+#### Local and Global Replacement
+
+*Local replacement* selects victims only from the faulting process's allocated frames. *Global replacement* allows a process to reclaim eligible frames holding another process's pages as well.
+
+The scope changes how processes influence one another:
+
+| Scope | Benefit | Limitation |
+| --- | --- | --- |
+| Local | Isolates a process's frame quota from another process's replacement choices | A process can thrash while another process has underused frames |
+| Global | Lets frame ownership adapt as demand changes | One workload can evict another workload's useful pages |
+
+## Memory-Mapped Files
+
+A *memory mapping* describes a region of a process's virtual address space, its permissions, and whether its contents come from a file or anonymous memory. Linux records these regions as [*virtual memory areas*](https://docs.kernel.org/mm/process_addrs.html) (VMAs), which can exist before any physical frames are allocated for their pages.
+
+> While a [[Memory Management|PTE]] records the translation state of **one** virtual page and is implemented in **hardware level**, a memory mapping can exist before a PTE, describe a **range** in the virtual address space, and is managed by the **OS**.
+
+### mmap
+
+[`mmap(2)`](https://man7.org/linux/man-pages/man2/mmap.2.html) is the  API in Linux to create such a mapping in the calling process's virtual address space. It can expose file contents through ordinary memory accesses or create anonymous, zero-initialized memory.
+
+With an ordinary buffered `read()`, the kernel reads file data into the page cache if it isn't already cached, then copies the requested bytes into the process's buffer. A file-backed `mmap()` can instead map the same cached physical frames into the process's address space. The program accesses the file bytes through ordinary loads, avoiding the extra copy into a separate buffer.
+
+The mapping can also cover a large file without loading it all into RAM upfront. Pages are populated on demand as the program accesses them, possibly with read-ahead. Uncached contents still require storage I/O, even though the program doesn't explicitly call `read()`.
+
+## Copy-on-Write
+
+*Copy-on-write* (COW) lets separate private mappings share physical contents until one mapping needs to modify them. Linux uses this for ordinary private memory across `fork()`, avoiding an immediate copy of every data page.
+
+Parent and child have separate page tables, but initially map the same frames with writes protected. Reading either mapping accesses the shared contents. A write triggers a page fault; if the page is still shared, the kernel allocates a frame, copies the contents, and makes the writer's mapping writable.
+
+The following example shows the child changing page 3 from contents `A` to `B`:
+
+![Copy-on-write after fork](./assets/copy-on-write.excalidraw)
+
+The parent's page 3 still maps to frame 2 and contains `A`. The child's page 3 maps to frame 7 and contains `B`. The virtual page number stays the same in both processes; only the child's mapping and contents change.
+
+## Pinned and Locked Pages
+
+A *pinned page* is held in physical memory while some operation requires it to remain available. It can't be reclaimed and reused for unrelated contents while that pin is held. Pinning can be temporary, such as for an I/O operation, or longer-lived.
+
+Keeping pages resident is useful when a fault or a change of physical backing would interfere with an operation:
+
+- Critical kernel code and data: fault handling and essential I/O paths must be available when needed.
+- Latency-sensitive application memory: avoid storage-backed page faults during critical work.
+- Device I/O buffers: keep the physical pages valid while the device accesses them.
+
+Pinned or otherwise nonpageable memory reduces the pool of frames available for reclaim. Holding too much of it can increase memory pressure on other workloads.
+
+### Application Memory Locking
+
+[`mlock(2)`](https://man7.org/linux/man-pages/man2/mlock.2.html) locks an address range into RAM. After it succeeds, the covered pages are resident and stay resident while the lock remains in effect. `munlock()` releases the lock; unmapping also removes it. `mlockall()` applies locking to a process's address space according to its flags.
+
+### Pinning for Device I/O
+
+With [*direct memory access*](https://docs.kernel.org/core-api/dma-api-howto.html) (DMA), a device controller transfers data between the device and RAM. The CPU sets up the operation, but doesn't execute the instructions that move the payload.
+
+With *programmed I/O*, the CPU repeatedly reads chunks from the device into registers and stores them in RAM. DMA lets the controller perform that transfer, leaving the CPU available for other work.
+
+For example, a DMA transfer of a 4 KiB disk block into RAM proceeds as follows:
+
+1. The driver prepares a RAM buffer and gives the disk controller its DMA address, the disk location, and the transfer size.
+2. The controller reads the block and writes it into the buffer through the memory interconnect.
+3. The controller reports completion, usually through an interrupt or a completion queue that the driver polls.
+
+The device uses DMA addresses rather than the process's normal page-table translations. Changing a process's PTE wouldn't redirect a transfer already targeting the old frame. If that frame were freed and reused, the device could overwrite unrelated data. A driver transferring directly into user memory therefore pins the backing pages until the transfer completes.
